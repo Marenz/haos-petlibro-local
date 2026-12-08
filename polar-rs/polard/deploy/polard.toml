@@ -1,0 +1,43 @@
+# Example for /etc/polar/polard.toml. Read by polard and polarctl.
+# Replace the serials (Settings > Device on the feeder, or the dl/PLAF109/<serial>/... topics).
+# The placeholders are rejected on purpose, so an unedited copy fails to start.
+timezone = "Europe/Berlin"
+db = "/var/lib/polar/polar.db"
+raw_retention_days = 90   # raw device posts; visits/feeds/meal history are kept (0 = forever)
+
+[meals]
+# off | shadow (log what the queue would do, feed per schedule) | active
+mode = "shadow"
+eaten_seconds = 45        # cumulative presence while open that counts as eaten
+retry_after_minutes = 90  # reopen an untouched plate this long after its door closed
+max_retries = 2           # reopens per plate
+retry_guard_minutes = 30  # skip a reopen that would still be open this close to the next slot
+max_open_minutes = 240    # throw a plate out after this much total open time
+max_age_hours = 24        # ... or this long after `polarctl loaded`
+
+[[feeder]]
+name = "one"
+serial = "YOUR_SERIAL_1"
+broker = "192.168.1.200"
+port = 1884
+local_host = "192.168.1.200"
+local_port = 1884
+schedule = "/var/lib/polar/schedule-one.json"
+
+[[feeder]]
+name = "two"
+serial = "YOUR_SERIAL_2"
+broker = "192.168.1.200"
+port = 1885
+local_host = "192.168.1.200"
+local_port = 1885
+schedule = "/var/lib/polar/schedule-two.json"
+
+[[feeder]]
+name = "three"
+serial = "YOUR_SERIAL_3"
+broker = "192.168.1.200"
+port = 1886
+local_host = "192.168.1.200"
+local_port = 1886
+schedule = "/var/lib/polar/schedule-three.json"

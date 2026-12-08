@@ -1,0 +1,13 @@
+[Unit]
+Description=Polar feeders: local cloud, presence log, meal queue
+After=network-online.target polar-broker@1.service polar-broker@2.service polar-broker@3.service
+Wants=network-online.target polar-broker@1.service polar-broker@2.service polar-broker@3.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/polard /etc/polar/polard.toml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
