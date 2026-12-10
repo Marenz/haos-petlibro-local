@@ -352,7 +352,20 @@ pub struct Cloud {
     // shortcut: deduplication is process-local; add a durable ledger for restart safety.
     pub last_fired: HashMap<ScheduleKey, i64>,
     pub previous_minute: Option<i64>,
+    /// Optional override for which plate a due schedule entry serves. Called
+    /// with the canonical entry, only while connected; returns the plate to
+    /// open. Must be side-effect free: it can run again on every tick until a
+    /// publish succeeds. Deduplication keys stay on the original entry, so a
+    /// changing answer can never re-fire a slot.
+    pub pick_plate: Option<PlatePicker>,
+    /// Called once per slot, after its feed publish was accepted, with the
+    /// canonical entry and the plate actually sent. Commit side effects here.
+    pub on_fired: Option<FiredHook>,
 }
+/// Plate override hook, see [`Cloud::pick_plate`].
+pub type PlatePicker = Box<dyn FnMut(&Value, DateTime<Utc>) -> i64 + Send>;
+/// Slot-fired hook, see [`Cloud::on_fired`].
+pub type FiredHook = Box<dyn FnMut(&Value, i64, DateTime<Utc>) + Send>;
 // Return true only when the MQTT client accepted the QoS 1 publication.
 pub type Publisher<'a> = dyn FnMut(&str, Value, bool) -> bool + 'a;
 impl Cloud {
@@ -372,6 +385,8 @@ impl Cloud {
             schedule_file: "/root/polar_schedule.json".into(),
             last_fired: HashMap::new(),
             previous_minute: None,
+            pick_plate: None,
+            on_fired: None,
         }
     }
     pub fn subscriptions(&self) -> [String; 2] {
@@ -552,8 +567,9 @@ impl Cloud {
     }
     /// Apply a `polar/cmd/schedule` request and persist the result.
     ///
-    /// Actions: `list`, `add`, `remove`, `enable`, `disable`, `clear`. `remove`
-    /// and `enable`/`disable` accept either a 1-based `index` or an entry `id`.
+    /// Actions: `list`, `add`, `remove`, `enable`, `disable`, `clear`,
+    /// `replace` (`{"entries":[...]}`, all-or-nothing). `remove` and
+    /// `enable`/`disable` accept either a 1-based `index` or an entry `id`.
     pub fn schedule_command(&mut self, data: &Value, send: &mut Publisher<'_>) -> Result<()> {
         let action = data.get("action").and_then(Value::as_str).unwrap_or("list");
         let mut entries = read_entries(&self.schedule_file)?;
@@ -586,10 +602,37 @@ impl Cloud {
                 entries.clear();
                 write_entries(&self.schedule_file, &entries)?;
             }
+            "replace" => {
+                // Atomic clear + add: every entry is validated before the
+                // file is touched, so a bad entry leaves the schedule intact.
+                let items = data
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| anyhow::anyhow!("replace needs an entries array"))?;
+                ensure!(
+                    items.len() <= MAX_SCHEDULES,
+                    "schedule is full ({MAX_SCHEDULES} entries max)"
+                );
+                let mut fresh: Vec<Value> = Vec::with_capacity(items.len());
+                for item in items {
+                    let entry = normalize_entry(item)?;
+                    ensure!(
+                        !fresh.iter().any(|existing| existing["id"] == entry["id"]),
+                        "duplicate schedule entry {}",
+                        entry["id"]
+                    );
+                    fresh.push(entry);
+                }
+                entries = fresh;
+                write_entries(&self.schedule_file, &entries)?;
+            }
             other => bail!("unknown schedule action: {other}"),
         }
         if let Some(status) = self.last_status.as_mut() {
-            status.insert("schedule".into(), schedule_state(&entries)["entries"].clone());
+            status.insert(
+                "schedule".into(),
+                schedule_state(&entries)["entries"].clone(),
+            );
         }
         self.publish("polar/schedule", schedule_state(&entries), true, send);
         Ok(())
@@ -609,14 +652,31 @@ impl Cloud {
         for entry in entries {
             match schedule_due(entry, self.tz, now, self.previous_minute) {
                 Ok(Some(key)) if !self.last_fired.contains_key(&key) => {
+                    let mut plate = entry.get("plate").cloned().unwrap_or(json!(1));
+                    let canonical = normalize_entry(entry).ok();
+                    // A disconnected publish fails anyway; don't consult the
+                    // hook for a slot that will be retried on the next tick.
+                    if let (true, Some(pick), Some(canonical)) =
+                        (self.connected, self.pick_plate.as_mut(), canonical.as_ref())
+                    {
+                        let chosen = pick(canonical, now);
+                        if (1..=3).contains(&chosen) {
+                            plate = json!(chosen);
+                        }
+                    }
                     let payload = feed_payload(
-                        entry.get("plate").unwrap_or(&json!(1)),
+                        &plate,
                         entry.get("duration").unwrap_or(&json!(240)),
                         self.tz,
                         now,
                     )?;
                     if self.publish(&format!("{}/service/sub", self.base), payload, false, send) {
                         self.last_fired.insert(key, now.timestamp());
+                        if let (Some(fired), Some(canonical)) =
+                            (self.on_fired.as_mut(), canonical.as_ref())
+                        {
+                            fired(canonical, plate.as_i64().unwrap_or(1), now);
+                        }
                     } else {
                         failed = true;
                     }

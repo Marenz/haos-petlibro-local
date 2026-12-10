@@ -607,9 +607,14 @@ fn bell_command_and_retained_guard() {
     // Non-JSON payloads stay rejected on every other command topic.
     for topic in ["polar/cmd/feed", "polar/cmd/set", "polar/cmd/config"] {
         assert!(c
-            .message(topic, b"PRESS", false, now(), Instant::now(), &mut |_, _, _| {
-                panic!("must not publish")
-            })
+            .message(
+                topic,
+                b"PRESS",
+                false,
+                now(),
+                Instant::now(),
+                &mut |_, _, _| { panic!("must not publish") }
+            )
             .is_err());
     }
     assert!(c.attrs.is_empty());
@@ -701,18 +706,14 @@ fn attr_refresh_on_connect_populates_controls() {
     .unwrap();
     let mut sent = 0;
     let base = c.base.clone();
-    c.timers(
-        now(),
-        mono + Duration::from_secs(2),
-        &mut |t, p, r| {
-            sent += 1;
-            assert_eq!(t, format!("{base}/service/sub"));
-            assert_eq!(p["cmd"], "ATTR_GET_SERVICE");
-            assert!(p["msgId"].as_str().unwrap().starts_with("attr-"));
-            assert!(!r);
-            true
-        },
-    );
+    c.timers(now(), mono + Duration::from_secs(2), &mut |t, p, r| {
+        sent += 1;
+        assert_eq!(t, format!("{base}/service/sub"));
+        assert_eq!(p["cmd"], "ATTR_GET_SERVICE");
+        assert!(p["msgId"].as_str().unwrap().starts_with("attr-"));
+        assert!(!r);
+        true
+    });
     assert_eq!(sent, 1);
     assert!(c.attr_due.is_none());
     c.message(
@@ -742,12 +743,13 @@ fn attr_fetch_waits_for_broker_and_ignores_failed_device_reply() {
     let mono = Instant::now();
     c.on_connect(mono);
     c.connected = false;
-    c.timers(
-        now(),
-        mono + Duration::from_secs(5),
-        &mut |_, _, _| panic!("must not publish while disconnected"),
+    c.timers(now(), mono + Duration::from_secs(5), &mut |_, _, _| {
+        panic!("must not publish while disconnected")
+    });
+    assert!(
+        c.attr_due.is_some(),
+        "fetch stays queued until the broker returns"
     );
-    assert!(c.attr_due.is_some(), "fetch stays queued until the broker returns");
     c.connected = true;
     let mut sent = 0;
     c.timers(now(), mono + Duration::from_secs(6), &mut |_, p, _| {
@@ -865,15 +867,36 @@ fn schedule_command_rejects_bad_input_and_clears() {
         r#"{"action":"remove","index":3}"#,
     ] {
         assert!(
-            c.message("polar/cmd/schedule", bad.as_bytes(), false, now(), Instant::now(), &mut |_, _, _| true)
-                .is_err(),
+            c.message(
+                "polar/cmd/schedule",
+                bad.as_bytes(),
+                false,
+                now(),
+                Instant::now(),
+                &mut |_, _, _| true
+            )
+            .is_err(),
             "should reject {bad}"
         );
     }
-    write_entries(&path, &[json!({"time":"07:00"}), json!({"time":"08:00","enabled":false})]).unwrap();
+    write_entries(
+        &path,
+        &[
+            json!({"time":"07:00"}),
+            json!({"time":"08:00","enabled":false}),
+        ],
+    )
+    .unwrap();
     assert_eq!(read_entries(&path).unwrap().len(), 2);
-    c.message("polar/cmd/schedule", br#"{"action":"clear"}"#, false, now(), Instant::now(), &mut |_, _, _| true)
-        .unwrap();
+    c.message(
+        "polar/cmd/schedule",
+        br#"{"action":"clear"}"#,
+        false,
+        now(),
+        Instant::now(),
+        &mut |_, _, _| true,
+    )
+    .unwrap();
     assert!(read_entries(&path).unwrap().is_empty());
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
@@ -893,4 +916,132 @@ fn disabled_entries_never_fire_and_ids_dedupe() {
     .unwrap();
     assert_eq!(calls, 0, "a disabled entry must not feed");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn pick_plate_overrides_plate_but_not_dedupe() {
+    let mut c = cloud();
+    let mut answer = 2;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    c.pick_plate = Some(Box::new(move |entry, _| {
+        log.lock().unwrap().push(entry["plate"].as_i64().unwrap());
+        answer += 1; // a different answer on every call must not re-fire the slot
+        answer
+    }));
+    let mut plates = Vec::new();
+    for date in [
+        "2026-10-09T13:00:00",
+        "2026-10-09T13:00:20",
+        "2026-10-09T13:02:00",
+    ] {
+        c.schedule(
+            &json!([{"time":"06:00","plate":1}]),
+            utc(date),
+            &mut |_, p, _| {
+                plates.push(p["plans"][0]["plate"].clone());
+                true
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(plates, vec![json!(3)], "fires once, with the picked plate");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![1],
+        "hook sees the scheduled plate"
+    );
+}
+
+#[test]
+fn hooks_skip_disconnected_and_fire_only_after_publish() {
+    use std::sync::{Arc, Mutex};
+    let mut c = cloud();
+    let picks = Arc::new(Mutex::new(0));
+    let fired = Arc::new(Mutex::new(Vec::new()));
+    let (p, f) = (picks.clone(), fired.clone());
+    c.pick_plate = Some(Box::new(move |_, _| {
+        *p.lock().unwrap() += 1;
+        2
+    }));
+    c.on_fired = Some(Box::new(move |entry, plate, _| {
+        f.lock()
+            .unwrap()
+            .push((entry["plate"].as_i64().unwrap(), plate));
+    }));
+    let entries = json!([{"time":"06:00","plate":1}]);
+    // Disconnected: neither hook runs, nothing is marked fired.
+    c.connected = false;
+    c.schedule(&entries, utc("2026-10-09T13:00:00"), &mut |_, _, _| true)
+        .unwrap();
+    assert_eq!(*picks.lock().unwrap(), 0);
+    // Connected but the client rejects the publish: pick runs, fired doesn't.
+    c.connected = true;
+    c.schedule(&entries, utc("2026-10-09T13:00:20"), &mut |_, _, _| false)
+        .unwrap();
+    assert_eq!(*picks.lock().unwrap(), 1);
+    assert!(fired.lock().unwrap().is_empty());
+    // Accepted: fired once with the scheduled entry and the plate sent.
+    for date in ["2026-10-09T13:00:40", "2026-10-09T13:01:00"] {
+        c.schedule(&entries, utc(date), &mut |_, _, _| true)
+            .unwrap();
+    }
+    assert_eq!(*fired.lock().unwrap(), vec![(1, 2)]);
+}
+
+#[test]
+fn schedule_replace_is_all_or_nothing() {
+    let path = temp_schedule("replace");
+    let mut c = cloud();
+    c.schedule_file = path.clone();
+    let mut published = Vec::new();
+    let mut send = |_: &str, v: Value, _: bool| {
+        published.push(v);
+        true
+    };
+    c.schedule_command(&json!({"action":"add","time":"13:00","plate":1}), &mut send)
+        .unwrap();
+    let bad = json!({"action":"replace","entries":[{"time":"15:00","plate":1},{"time":"25:00","plate":2}]});
+    assert!(c.schedule_command(&bad, &mut send).is_err());
+    let dup = json!({"action":"replace","entries":[{"time":"15:00","plate":1},{"time":"15:00","plate":1}]});
+    assert!(c.schedule_command(&dup, &mut send).is_err());
+    assert!(c
+        .schedule_command(&json!({"action":"replace"}), &mut send)
+        .is_err());
+    let kept = read_entries(&path).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        kept[0]["time"], "13:00",
+        "failed replace leaves the file alone"
+    );
+    let good = json!({"action":"replace","entries":[{"time":"15:00","plate":1},{"time":"19:00","plate":2,"duration":60}]});
+    c.schedule_command(&good, &mut send).unwrap();
+    let now: Vec<_> = read_entries(&path)
+        .unwrap()
+        .iter()
+        .map(|e| (e["time"].clone(), e["plate"].clone()))
+        .collect();
+    assert_eq!(
+        now,
+        vec![(json!("15:00"), json!(1)), (json!("19:00"), json!(2))]
+    );
+    assert_eq!(published.last().unwrap()["count"], 2);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn pick_plate_out_of_range_keeps_scheduled_plate() {
+    let mut c = cloud();
+    c.pick_plate = Some(Box::new(|_, _| 0));
+    let mut plates = Vec::new();
+    c.schedule(
+        &json!([{"time":"06:00","plate":2}]),
+        now(),
+        &mut |_, p, _| {
+            plates.push(p["plans"][0]["plate"].clone());
+            true
+        },
+    )
+    .unwrap();
+    assert_eq!(plates, vec![json!(2)]);
 }

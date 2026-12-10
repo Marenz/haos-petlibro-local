@@ -1,0 +1,27 @@
+[package]
+name = "polard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "One daemon for all Polar feeders: local cloud, presence log, meal queue"
+
+[[bin]]
+name = "polard"
+path = "src/bin/polard.rs"
+
+[[bin]]
+name = "polarctl"
+path = "src/bin/polarctl.rs"
+
+[dependencies]
+polar-cloud = { path = "../polar-cloud" }
+anyhow.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+rumqttc.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+rusqlite = { version = "0.33", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
